@@ -1,4 +1,5 @@
 import logging
+import warnings
 from pathlib import Path
 
 import xarray as xr
@@ -10,6 +11,7 @@ from ggpymanager.config import (
     GRAMM_METEO_TIMESERIES_FILE_NAME,
     MATCHING_LOSS_FILE_NAME,
     STATUS_LOG_FILE_NAME,
+    YEARLY_OUTPUT_FILE_FORMATTER,
 )
 
 _METEO_PREPROCESS = {
@@ -18,6 +20,77 @@ _METEO_PREPROCESS = {
     "gral_meteo_catalog": "gral",
     "gral_meteo_timeseries": "gral",
 }
+
+_YEARLY_OUTPUTS = {
+    "matching_loss": MATCHING_LOSS_FILE_NAME,
+    "concentration_timeseries": CONCENTRATION_TIMESERIES_FILE_NAME,
+    "gramm_meteo_timeseries": GRAMM_METEO_TIMESERIES_FILE_NAME,
+    "gral_meteo_timeseries": GRAL_METEO_TIMESERIES_FILE_NAME,
+}
+"""Outputs written as one file per year, mapped to their legacy file names."""
+
+
+def yearly_output_path(output_path: str | Path, file_name: str, year: int) -> Path:
+    """Return the path of the per-year version of an output file.
+
+    Parameters
+    ----------
+    output_path : str | Path
+        Directory containing the output files.
+    file_name : str
+        Legacy single-file name, e.g. ``"matching_loss.nc"``.
+    year : int
+        Year covered by the file.
+
+    Returns
+    -------
+    Path
+        For example ``<output_path>/matching_loss_2015.nc``.
+    """
+    name = Path(file_name)
+    return Path(output_path) / YEARLY_OUTPUT_FILE_FORMATTER.format(
+        stem=name.stem, year=year, suffix=name.suffix
+    )
+
+
+def find_yearly_output_files(output_path: str | Path, file_name: str) -> list[Path]:
+    """Return all per-year files of an output, sorted by year."""
+    name = Path(file_name)
+    pattern = f"{name.stem}_[0-9][0-9][0-9][0-9]{name.suffix}"
+    return sorted(Path(output_path).glob(pattern))
+
+
+def warn_legacy_output_file(path: str | Path) -> None:
+    """Emit a deprecation warning for reading a legacy single-file output."""
+    message = (
+        f"Reading legacy single-file output {path}. Outputs spanning the whole "
+        "period are deprecated and will no longer be read in a future version; "
+        "regenerate them as per-year files with `ggpy match` and `ggpy timeseries`."
+    )
+    logging.warning(message)
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
+def _open_yearly_output(data_name: str, output_path: Path) -> xr.Dataset:
+    file_name = _YEARLY_OUTPUTS[data_name]
+    files = find_yearly_output_files(output_path, file_name)
+    if files:
+        logging.info(f"Opening {data_name} from {len(files)} yearly files")
+        return xr.open_mfdataset(
+            files,
+            combine="by_coords",
+            data_vars="minimal",
+            coords="minimal",
+            compat="override",
+        )
+    legacy_path = output_path / file_name
+    if legacy_path.exists():
+        warn_legacy_output_file(legacy_path)
+        return xr.open_mfdataset(legacy_path)
+    raise FileNotFoundError(
+        f"No yearly files for {data_name} found in {output_path} "
+        f"(expected e.g. {yearly_output_path(output_path, file_name, 2015).name})."
+    )
 
 
 def preprocess_gral_meteo(ds: xr.Dataset) -> xr.Dataset:
@@ -150,6 +223,11 @@ def load(data_name: str, config: dict) -> xr.Dataset:
           - "model_meteo_timeseries"
           - "background_co2"
 
+        ``matching_loss`` and the ``*_timeseries`` outputs are stored as one
+        file per year (e.g. ``matching_loss_2015.nc``) and are combined along
+        ``time`` on load. If no yearly files exist, the legacy single file
+        (e.g. ``matching_loss.nc``) is read with a deprecation warning.
+
     config : dict
         The configuration dictionary containing paths to the datasets.
 
@@ -194,17 +272,13 @@ def load(data_name: str, config: dict) -> xr.Dataset:
         "gral_meteo_catalog": Path(c["gral_meteo_path"]) / "meteo.nc",
         "gral_co2_catalog": Path(c["gral_co2_path"]) / "co2.nc",
         # Outputs
-        "matching_loss": Path(c["output_path"]) / MATCHING_LOSS_FILE_NAME,
-        "concentration_timeseries": Path(c["output_path"])
-        / CONCENTRATION_TIMESERIES_FILE_NAME,
-        "gramm_meteo_timeseries": Path(c["output_path"])
-        / GRAMM_METEO_TIMESERIES_FILE_NAME,
-        "gral_meteo_timeseries": Path(c["output_path"])
-        / GRAL_METEO_TIMESERIES_FILE_NAME,
         "background_co2": Path(c["output_path"]) / BACKGROUND_CO2_FILE_NAME,
     }
-    logging.info(f"Opening {data_name} from {file_paths[data_name]}")
-    ds = xr.open_mfdataset(file_paths[data_name])
+    if data_name in _YEARLY_OUTPUTS:
+        ds = _open_yearly_output(data_name, Path(c["output_path"]))
+    else:
+        logging.info(f"Opening {data_name} from {file_paths[data_name]}")
+        ds = xr.open_mfdataset(file_paths[data_name])
     if data_name in _METEO_PREPROCESS:
         if _METEO_PREPROCESS[data_name] == "gramm":
             ds = preprocess_gramm_meteo(ds)

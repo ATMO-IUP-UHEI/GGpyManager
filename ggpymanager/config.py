@@ -63,6 +63,8 @@ CONCENTRATION_TIMESERIES_FILE_NAME = "concentration_timeseries.nc"
 GRAMM_METEO_TIMESERIES_FILE_NAME = "gramm_meteo_timeseries.nc"
 GRAL_METEO_TIMESERIES_FILE_NAME = "gral_meteo_timeseries.nc"
 BACKGROUND_CO2_FILE_NAME = "background_co2.nc"
+YEARLY_OUTPUT_FILE_FORMATTER = "{stem}_{year:04d}{suffix}"
+"""Formatter for per-year output files, e.g. ``matching_loss_2015.nc``."""
 
 
 # Pydantic models for configuration validation

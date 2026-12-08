@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
@@ -146,16 +147,335 @@ class TestGenerateMatchingLossFile:
     def test_matching_loss_file_not_overwritten_if_exists(
         self, tmp_path, matching_config, caplog
     ):
-        """Test that existing matching loss file is not overwritten."""
-        # Create existing file
+        """Test that existing yearly matching loss file is not overwritten."""
+        caplog.set_level("INFO")
         output_path = Path(matching_config["output_path"])
-        matching_file = output_path / ggp.config.MATCHING_LOSS_FILE_NAME
+        matching_file = output_path / "matching_loss_2020.nc"
         matching_file.write_text("existing data")
 
         cli_functions.generate_matching_loss_file(matching_config)
 
         assert "already exists" in caplog.text
         assert matching_file.read_text() == "existing data"
+
+    @pytest.fixture
+    def two_year_setup(
+        self, tmp_path, matching_config, sample_gramm_meteo, sample_gral_meteo
+    ):
+        """Write inputs covering 2019-12-31 12:00 to 2020-01-01 11:00."""
+        times = pd.date_range("2019-12-31 12:00", periods=24, freq="h")
+        rng = np.random.default_rng(0)
+        meteo = xr.Dataset(
+            {
+                name: (["time", "station"], rng.random((24, 3)).astype("float32"))
+                for name in ["u_wind", "v_wind", "global_radiation"]
+            },
+            coords={"time": times, "station": ["station_1", "station_2", "station_3"]},
+        )
+        (tmp_path / "meteo").mkdir()
+        meteo.to_netcdf(tmp_path / "meteo" / "meteo.nc")
+        (tmp_path / "gral").mkdir()
+        sample_gral_meteo.to_netcdf(tmp_path / "gral" / "meteo.nc")
+        config = dict(matching_config)
+        config["matching"] = dict(
+            matching_config["matching"],
+            time_start="2019-12-31 12:00",
+            time_end="2020-01-01 11:00",
+            loss_types=["rmse"],
+        )
+        return config
+
+    @staticmethod
+    def _fake_matching_loss(u, v, u_model, v_model, **kwargs):
+        return xr.DataArray(
+            np.zeros((u.sizes["time"], u_model.sizes["sim_id"])),
+            coords={"time": u["time"], "sim_id": u_model["sim_id"]},
+            dims=["time", "sim_id"],
+        )
+
+    def test_matching_loss_split_into_yearly_files(
+        self, two_year_setup, sample_gramm_meteo
+    ):
+        """A period spanning two years yields one file per year."""
+        config = two_year_setup
+        output_path = Path(config["output_path"])
+        with patch.object(ggp, "load", return_value=sample_gramm_meteo), patch.object(
+            ggp.analysis,
+            "compute_matching_loss",
+            side_effect=self._fake_matching_loss,
+        ):
+            cli_functions.generate_matching_loss_file(config)
+
+        assert not (output_path / ggp.config.MATCHING_LOSS_FILE_NAME).exists()
+        for year, first, last in [
+            (2019, "2019-12-31T12:00", "2019-12-31T23:00"),
+            (2020, "2020-01-01T00:00", "2020-01-01T11:00"),
+        ]:
+            with xr.open_dataset(output_path / f"matching_loss_{year}.nc") as ds:
+                assert ds.sizes["time"] == 12
+                assert str(ds["time"].values[0])[:16] == first
+                assert str(ds["time"].values[-1])[:16] == last
+                assert list(ds["loss_type"].values) == [
+                    "rmse - filter: False",
+                    "rmse - filter: True",
+                ]
+                assert "n_stations_per_time" in ds
+
+    def test_only_missing_years_are_computed(self, two_year_setup, sample_gramm_meteo):
+        """Years whose file exists are skipped, the others are computed."""
+        config = two_year_setup
+        output_path = Path(config["output_path"])
+        existing = output_path / "matching_loss_2019.nc"
+        existing.write_text("existing data")
+        with patch.object(ggp, "load", return_value=sample_gramm_meteo), patch.object(
+            ggp.analysis,
+            "compute_matching_loss",
+            side_effect=self._fake_matching_loss,
+        ) as compute:
+            cli_functions.generate_matching_loss_file(config)
+
+        assert existing.read_text() == "existing data"
+        assert (output_path / "matching_loss_2020.nc").exists()
+        # One call per loss type and filter setting, for 2020 only
+        assert compute.call_count == 2
+        for call in compute.call_args_list:
+            assert (call.args[0]["time"].dt.year == 2020).all()
+
+
+class TestYearlyPeriods:
+    """Tests for splitting a period into calendar years."""
+
+    def test_single_year(self):
+        periods = cli_functions._yearly_periods("2020-01-01", "2020-12-31 23:00")
+        assert periods == [
+            (2020, pd.Timestamp("2020-01-01"), pd.Timestamp("2020-12-31 23:00"))
+        ]
+
+    def test_partial_first_and_last_year(self):
+        periods = cli_functions._yearly_periods("2015-06-01", "2017-03-31 23:00")
+        assert [p[0] for p in periods] == [2015, 2016, 2017]
+        assert periods[0][1] == pd.Timestamp("2015-06-01")
+        assert periods[0][2] > pd.Timestamp("2015-12-31 23:59:59")
+        assert periods[0][2] < pd.Timestamp("2016-01-01")
+        assert periods[1][1] == pd.Timestamp("2016-01-01")
+        assert periods[1][2] < pd.Timestamp("2017-01-01")
+        assert periods[2][1] == pd.Timestamp("2017-01-01")
+        assert periods[2][2] == pd.Timestamp("2017-03-31 23:00")
+
+    def test_slices_do_not_overlap(self):
+        times = pd.date_range("2015-12-31 20:00", "2016-01-01 03:00", freq="h")
+        da = xr.DataArray(np.arange(len(times)), coords={"time": times})
+        periods = cli_functions._yearly_periods(times[0], times[-1])
+        sizes = [da.sel(time=slice(s, e)).size for _, s, e in periods]
+        assert sizes == [4, 4]
+
+    def test_end_before_start_raises(self):
+        with pytest.raises(ValueError):
+            cli_functions._yearly_periods("2020-01-02", "2020-01-01")
+
+
+def _matching_loss_dataset(times):
+    n_sims = 4
+    rng = np.random.default_rng(1)
+    return xr.Dataset(
+        {
+            "matching_loss": (
+                ["loss_type", "time", "sim_id"],
+                rng.random((2, len(times), n_sims)).astype("float32"),
+            )
+        },
+        coords={
+            "loss_type": ["rmse - filter: False", "rmse - filter: True"],
+            "time": times,
+            "sim_id": np.arange(1, n_sims + 1),
+        },
+    )
+
+
+def _load_config(output_path):
+    return {
+        "output_path": str(output_path),
+        "meteo_path": "unused",
+        "co2_measurements_path": "unused",
+        "data_path": "unused",
+        "source_groups_path": "unused",
+        "area_id_path": "unused",
+        "temporal_profiles_path": "unused",
+        "gramm_meteo_path": "unused",
+        "gral_meteo_path": "unused",
+        "gral_co2_path": "unused",
+        "domain": {"gramm": {"conf_path": "unused"}, "gral": {"conf_path": "unused"}},
+    }
+
+
+class TestLoadYearlyOutputs:
+    """Tests for loading per-year output files with ggp.load."""
+
+    def test_yearly_files_are_combined(self, tmp_path):
+        times = pd.date_range("2019-12-31 12:00", periods=24, freq="h")
+        ds = _matching_loss_dataset(times)
+        ds.sel(time="2019").to_netcdf(tmp_path / "matching_loss_2019.nc")
+        ds.sel(time="2020").to_netcdf(tmp_path / "matching_loss_2020.nc")
+
+        loaded = ggp.load("matching_loss", _load_config(tmp_path))
+
+        assert loaded.sizes["time"] == 24
+        xr.testing.assert_allclose(loaded.load(), ds)
+
+    def test_legacy_file_fallback_warns(self, tmp_path):
+        times = pd.date_range("2020-01-01", periods=5, freq="h")
+        _matching_loss_dataset(times).to_netcdf(tmp_path / "matching_loss.nc")
+
+        with pytest.warns(DeprecationWarning, match="legacy"):
+            loaded = ggp.load("matching_loss", _load_config(tmp_path))
+
+        assert loaded.sizes["time"] == 5
+
+    def test_yearly_files_take_precedence_over_legacy(self, tmp_path):
+        times = pd.date_range("2020-01-01", periods=5, freq="h")
+        _matching_loss_dataset(times).to_netcdf(tmp_path / "matching_loss.nc")
+        _matching_loss_dataset(times[:2]).to_netcdf(
+            tmp_path / "matching_loss_2020.nc"
+        )
+
+        loaded = ggp.load("matching_loss", _load_config(tmp_path))
+
+        assert loaded.sizes["time"] == 2
+
+    def test_missing_output_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            ggp.load("concentration_timeseries", _load_config(tmp_path))
+
+
+class TestGenerateTimeseries:
+    """Tests for the per-year generate_timeseries function."""
+
+    @pytest.fixture
+    def timeseries_inputs(self):
+        n_sims, stations, sources = 4, ["s1", "s2"], 3
+        rng = np.random.default_rng(2)
+        times = pd.date_range("2019-12-31 12:00", periods=24, freq="h")
+
+        def meteo():
+            return xr.Dataset(
+                {"u": (["sim_id", "station"], rng.random((n_sims, 2)))},
+                coords={"sim_id": np.arange(1, n_sims + 1), "station": stations},
+            )
+
+        return {
+            "gramm_meteo": meteo(),
+            "gral_meteo": meteo(),
+            "gral_concentration": xr.DataArray(
+                rng.random((n_sims, 2, sources)),
+                coords={
+                    "sim_id": np.arange(1, n_sims + 1),
+                    "station": stations,
+                    "source": np.arange(sources),
+                },
+                dims=["sim_id", "station", "source"],
+            ),
+            "source_groups": xr.Dataset(
+                {"type": ("source", ["traffic", "heating", "traffic"])},
+                coords={"source": np.arange(sources)},
+            ),
+            "temporal_factor": xr.DataArray(
+                rng.random((24, 2)),
+                coords={"time": times, "type": ["heating", "traffic"]},
+                dims=["time", "type"],
+            ),
+            "pressure": xr.DataArray(
+                np.full((24, 2), 101325.0),
+                coords={"time": times, "station": stations},
+                dims=["time", "station"],
+            ),
+            "temperature": xr.DataArray(
+                np.full((24, 2), 288.0),
+                coords={"time": times, "station": stations},
+                dims=["time", "station"],
+            ),
+        }
+
+    @pytest.fixture
+    def timeseries_config(self, tmp_path):
+        return {
+            "output_path": str(tmp_path),
+            "matching": {
+                "time_start": "2019-12-31 12:00",
+                "time_end": "2020-01-01 11:00",
+                "n_best_simulations": 2,
+            },
+        }
+
+    def _write_yearly_matching_loss(self, tmp_path):
+        times = pd.date_range("2019-12-31 12:00", periods=24, freq="h")
+        ds = _matching_loss_dataset(times)
+        ds.sel(time="2019").to_netcdf(tmp_path / "matching_loss_2019.nc")
+        ds.sel(time="2020").to_netcdf(tmp_path / "matching_loss_2020.nc")
+
+    def test_timeseries_split_into_yearly_files(
+        self, tmp_path, timeseries_config, timeseries_inputs
+    ):
+        self._write_yearly_matching_loss(tmp_path)
+        with patch.object(
+            cli_functions, "_open_timeseries_inputs", return_value=timeseries_inputs
+        ):
+            cli_functions.generate_timeseries(timeseries_config)
+
+        for year in (2019, 2020):
+            for name in [
+                "concentration_timeseries",
+                "gramm_meteo_timeseries",
+                "gral_meteo_timeseries",
+            ]:
+                with xr.open_dataset(tmp_path / f"{name}_{year}.nc") as ds:
+                    assert ds.sizes["time"] == 12
+                    assert (ds["time"].dt.year == year).all()
+        with xr.open_dataset(tmp_path / "concentration_timeseries_2020.nc") as ds:
+            assert ds["co2_timeseries"].sizes["best_sim_id"] == 2
+            assert "loss_diff" in ds.coords
+
+    def test_legacy_matching_loss_fallback_warns(
+        self, tmp_path, timeseries_config, timeseries_inputs
+    ):
+        times = pd.date_range("2019-12-31 12:00", periods=24, freq="h")
+        _matching_loss_dataset(times).to_netcdf(tmp_path / "matching_loss.nc")
+        with patch.object(
+            cli_functions, "_open_timeseries_inputs", return_value=timeseries_inputs
+        ), pytest.warns(DeprecationWarning, match="legacy"):
+            cli_functions.generate_timeseries(timeseries_config)
+
+        with xr.open_dataset(tmp_path / "gral_meteo_timeseries_2019.nc") as ds:
+            assert ds.sizes["time"] == 12
+
+    def test_existing_yearly_files_are_skipped(self, tmp_path, timeseries_config):
+        for year in (2019, 2020):
+            for name in [
+                "concentration_timeseries",
+                "gramm_meteo_timeseries",
+                "gral_meteo_timeseries",
+            ]:
+                (tmp_path / f"{name}_{year}.nc").write_text("existing")
+        with patch.object(cli_functions, "_open_timeseries_inputs") as open_inputs:
+            cli_functions.generate_timeseries(timeseries_config)
+        open_inputs.assert_not_called()
+
+    def test_missing_matching_loss_raises(self, tmp_path, timeseries_config):
+        with patch.object(cli_functions, "_open_timeseries_inputs", return_value={}):
+            with pytest.raises(FileNotFoundError, match="ggpy match"):
+                cli_functions.generate_timeseries(timeseries_config)
+
+    def test_temporal_factor_not_covering_year_raises(
+        self, tmp_path, timeseries_config, timeseries_inputs
+    ):
+        self._write_yearly_matching_loss(tmp_path)
+        timeseries_inputs["temporal_factor"] = timeseries_inputs[
+            "temporal_factor"
+        ].sel(time="2019")
+        with patch.object(
+            cli_functions, "_open_timeseries_inputs", return_value=timeseries_inputs
+        ):
+            with pytest.raises(ValueError, match="2020"):
+                cli_functions.generate_timeseries(timeseries_config)
 
 
 class TestSaveNetcdfWithCfCheck:
